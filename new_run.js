@@ -48,6 +48,8 @@ const templatePauseElement = document.getElementById('pause-template');
 const pauseContainer = document.getElementById('pause-container');
 const fpsInfoButton = document.getElementById('fpsinfo');
 const vidInfoButton = document.getElementById('vidinfo');
+const speedWrap = document.getElementById('speed-wrap');
+const speedSelect = document.getElementById('speed');
 // eslint-disable-next-line no-template-curly-in-string
 const currentModMessage = localStorage.getItem('currentModMessage') || 'Mod Message: Time starts at ${start} and ends at ${end}${pauses}with a framerate of ${framerate} FPS to get a final time of ${timeStr}.\nRetimed using [Video Retimer+](https://video-retimer.onrender.com/)';
 const pauseTimes = [];
@@ -322,6 +324,187 @@ function onPlayerPlaying() {
 	validateFramerate();
 }
 
+// Speeds offered above what the embedded players can do on their own.
+const FAST_FORWARD_RATES = [3, 4, 5, 8, 10, 16, 20];
+// How often fast-forward checks on the player (ms).
+const FAST_FORWARD_POLL_MS = 25;
+// How close (in seconds of video) a reported position must be to one we expect.
+const FAST_FORWARD_TOLERANCE = 0.5;
+// The longest a learned jump time may get (ms).
+const FAST_FORWARD_MAX_JUMP_MS = 1500;
+// How many recent landing times to learn the jump time from.
+const FAST_FORWARD_LANDINGS_KEPT = 5;
+// Margin added to the quickest recent landing (ms), so the landed frame is seen.
+const FAST_FORWARD_LANDING_MARGIN_MS = 150;
+// How far (in seconds of video) a player must have played past a jump to show it landed.
+const FAST_FORWARD_LANDED_PLAY = 0.05;
+// After this many position reports in a row without a landing, jumps may be coming faster
+// than the player can finish them, so wait longer.
+const FAST_FORWARD_BACKOFF_REPORTS = 6;
+const FAST_FORWARD_BACKOFF_MS = 100;
+
+/*
+ * Adds a playback speed picker for an embedded player.
+ * Speeds up to embed.maxNativeRate are applied by the player itself. Faster speeds are
+ * emulated, because the YouTube embed caps speed at 2x and the Twitch embed has no speed
+ * control at all. The video is jumped to where it would be at the chosen speed, and
+ * jumped again as soon as that jump has landed. A jump takes the player a few hundred
+ * milliseconds, and the landed frame stays on screen while the next one loads, so the
+ * frames shown are evenly spaced instead of runs of normal playback between big skips.
+ * Where it jumps to is counted from a clock, so the speed stays exact: if the player has
+ * to load, the jump after it is bigger.
+ *
+ * embed.jumpMs is how long to give a jump before making the next one. YouTube says when a
+ * jump is loading, so it only needs a moment to say so. Twitch doesn't say when a jump has
+ * landed and reports its position only about once a second, so with embed.learnJumpMs the
+ * wait is learned from those reports instead (embed.jumpMs is then the shortest wait).
+ */
+function setupSpeedControl(rates, embed) {
+	let targetRate = 1;
+	let timer = null;
+	// The video position at a moment in time, from which the chosen speed is counted.
+	let anchor = null;
+	// Recent jumps, oldest first: where to, when, whether it was a real seek, and whether
+	// the player had to load to get there.
+	let jumps = [];
+	// Since when the player has been somewhere fast-forward didn't put it.
+	let strayingSince = 0;
+	let { jumpMs } = embed;
+	// How long recent jumps took to land (ms).
+	let landings = [];
+	let lastReported = null;
+	let reportsWithoutLanding = 0;
+
+	function restart() {
+		anchor = null;
+		jumps = [];
+		strayingSince = 0;
+	}
+
+	function stopFastForward() {
+		clearInterval(timer);
+		timer = null;
+		restart();
+	}
+
+	// A position report that shows the player playing on past a jump tells how long ago it
+	// landed. Right after a jump Twitch just reports the position asked for, which says
+	// nothing about whether it got there.
+	function learnJumpTime(reported, now) {
+		if (!embed.learnJumpMs || reported === lastReported) return;
+		lastReported = reported;
+		const rate = embed.getRate();
+		for (let i = jumps.length - 1; i >= 0; i--) {
+			const { target, wall } = jumps[i];
+			const played = reported - target;
+			if (played >= -0.25 && played <= ((now - wall) / 1000) * rate + 0.25) {
+				// A load makes the jump look slow for reasons that don't apply to the next one.
+				if (!jumps[i].seek || jumps[i].loaded) return;
+				if (played < FAST_FORWARD_LANDED_PLAY) {
+					reportsWithoutLanding += 1;
+					if (reportsWithoutLanding >= FAST_FORWARD_BACKOFF_REPORTS) {
+						reportsWithoutLanding = 0;
+						jumpMs = Math.min(jumpMs + FAST_FORWARD_BACKOFF_MS, FAST_FORWARD_MAX_JUMP_MS);
+					}
+					return;
+				}
+				reportsWithoutLanding = 0;
+				const landing = now - wall - (played / rate) * 1000;
+				landings = [...landings.slice(1 - FAST_FORWARD_LANDINGS_KEPT), landing];
+				// A late report makes a jump look slower than it was, so trust the quickest.
+				const learned = Math.min(...landings) + FAST_FORWARD_LANDING_MARGIN_MS;
+				jumpMs = Math.min(Math.max(learned, embed.jumpMs), FAST_FORWARD_MAX_JUMP_MS);
+				return;
+			}
+		}
+	}
+
+	// Whether the reported position is one the player can be at: no further back than where
+	// we put it a while ago (it may still be reporting an old position), and no further on
+	// than playing on from the last jump.
+	function isOnTrack(reported, now) {
+		const last = jumps[jumps.length - 1];
+		const settledBefore = now - embed.positionLagMs - jumpMs;
+		const settled = jumps.filter((jump) => jump.wall <= settledBefore);
+		const earliest = (settled.length ? settled[settled.length - 1] : jumps[0]).target;
+		const furthest = last.target + ((now - last.wall) / 1000) * embed.getRate();
+		return reported >= earliest - FAST_FORWARD_TOLERANCE
+			&& reported <= furthest + FAST_FORWARD_TOLERANCE;
+	}
+
+	function tick() {
+		const last = jumps[jumps.length - 1];
+		// Still loading: wait. The clock keeps running, so the next jump catches up.
+		if (embed.isBuffering()) {
+			if (last) last.loaded = true;
+			return;
+		}
+		if (!embed.isPlaying()) {
+			// Paused or ended: start counting afresh from wherever playback resumes.
+			restart();
+			return;
+		}
+		const now = performance.now();
+		const reported = embed.getCurrentTime();
+		learnJumpTime(reported, now);
+		if (!anchor) {
+			anchor = { position: reported, wall: now };
+			jumps = [{ target: reported, wall: now, seek: false }];
+			return;
+		}
+		if (now - last.wall < jumpMs) return;
+		if (isOnTrack(reported, now)) {
+			strayingSince = 0;
+		} else {
+			if (!strayingSince) strayingSince = now;
+			if (now - strayingSince < embed.positionLagMs) return;
+			// The user moved the player: carry on from where they put it.
+			restart();
+			return;
+		}
+		// Always go where the clock says, so the chosen speed holds even when loading is slow:
+		// the jump after a load makes up all the time it took.
+		const target = anchor.position + ((now - anchor.wall) / 1000) * targetRate;
+		const duration = embed.getDuration();
+		// Let the last few seconds play out instead of jumping past the end.
+		if (duration && target >= duration) return;
+		embed.seekTo(target);
+		jumps = [...jumps.slice(-15), { target, wall: now, seek: true }];
+	}
+
+	function apply(rate) {
+		targetRate = rate;
+		restart();
+		embed.setRate(Math.min(rate, embed.maxNativeRate));
+		if (rate <= embed.maxNativeRate) {
+			stopFastForward();
+		} else if (!timer) {
+			timer = setInterval(tick, FAST_FORWARD_POLL_MS);
+		}
+	}
+
+	rates.forEach((rate) => {
+		const option = document.createElement('option');
+		option.value = String(rate);
+		option.textContent = `${rate}×`;
+		speedSelect.appendChild(option);
+	});
+	speedSelect.value = '1';
+	speedSelect.onchange = () => apply(parseFloat(speedSelect.value));
+	speedWrap.style.display = 'inline';
+
+	return {
+		// Keep the picker in step when the speed is changed from the player's own menu.
+		nativeRateChanged(rate) {
+			// Fast-forwarding sets the player to its top speed; that change is ours.
+			if (timer && rate === embed.maxNativeRate) return;
+			stopFastForward();
+			targetRate = rate;
+			if (rates.includes(rate)) speedSelect.value = String(rate);
+		},
+	};
+}
+
 // Load the player.
 switch (type) {
 	case 'y':
@@ -330,6 +513,7 @@ switch (type) {
 		vidInfoButton.style.display = 'inline';
 		const youtubeOrigin = window.location.origin;
 		videoIframe.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?enablejsapi=1&origin=${encodeURIComponent(youtubeOrigin)}`;
+		let speedControl = null;
 
 		function onYoutubeError(event) {
 			console.log(event);
@@ -351,6 +535,28 @@ switch (type) {
 					youtube.playVideo();
 				},
 			};
+			const nativeRates = youtube.getAvailablePlaybackRates() || [];
+			if (!nativeRates.length) nativeRates.push(1);
+			const maxNativeRate = Math.max(...nativeRates);
+			speedControl = setupSpeedControl(
+				[...nativeRates, ...FAST_FORWARD_RATES.filter((rate) => rate > maxNativeRate)],
+				{
+					maxNativeRate,
+					// YouTube says within a few milliseconds when a jump needs loading.
+					jumpMs: 50,
+					// YouTube reports a jump's new position right away.
+					positionLagMs: 250,
+					setRate: (rate) => youtube.setPlaybackRate(rate),
+					getRate: () => youtube.getPlaybackRate(),
+					// eslint-disable-next-line no-undef
+					isPlaying: () => youtube.getPlayerState() === YT.PlayerState.PLAYING,
+					// eslint-disable-next-line no-undef
+					isBuffering: () => youtube.getPlayerState() === YT.PlayerState.BUFFERING,
+					getCurrentTime: () => youtube.getCurrentTime() || 0,
+					getDuration: () => youtube.getDuration(),
+					seekTo: (timestamp) => youtube.seekTo(timestamp, true),
+				},
+			);
 			onPlayerReady();
 		}
 		function createYoutubePlayer() {
@@ -360,6 +566,7 @@ switch (type) {
 				events: {
 					onReady: onYoutubeReady,
 					onError: onYoutubeError,
+					onPlaybackRateChange: (event) => speedControl?.nativeRateChanged(event.data),
 				},
 			});
 		}
@@ -397,6 +604,23 @@ switch (type) {
 				twitch.play();
 			},
 		};
+		// The Twitch embed API can't change playback speed, so every speed above 1x is emulated.
+		setupSpeedControl([1, 1.5, 2, ...FAST_FORWARD_RATES], {
+			maxNativeRate: 1,
+			// A Twitch jump took 300-340 ms to land in testing. Learned from its reports from there.
+			jumpMs: 400,
+			learnJumpMs: true,
+			// Twitch reports its position about once a second, and can briefly report the
+			// old position after a jump.
+			positionLagMs: 2000,
+			setRate() {},
+			getRate: () => 1,
+			isPlaying: () => twitch.getPlayerState().playback === 'Playing',
+			isBuffering: () => twitch.getPlayerState().playback === 'Buffering',
+			getCurrentTime: () => twitch.getCurrentTime(),
+			getDuration: () => twitch.getDuration(),
+			seekTo: (timestamp) => twitch.seek(timestamp),
+		});
 		// eslint-disable-next-line no-undef
 		twitch.addEventListener(Twitch.Player.READY, onPlayerReady);
 		// eslint-disable-next-line no-undef
